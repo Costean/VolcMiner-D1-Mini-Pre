@@ -1,0 +1,77 @@
+#!/bin/sh
+# Author: Costean OS
+# Stratum proxy monitor (costean.15). Starts one costean-stratum proxy per
+# pool that is set to V1+TLS or V2 in /config/costean-proxy.conf, listening
+# on 127.0.0.1:340N, and restarts a proxy that dies. Restarts are counted in
+# /tmp/costean-stratum/pN.restarts for the Discord alerts.
+# Never prints passwords (the proxy config holds none).
+. /usr/lib/costean/pools.sh
+BIN=${COSTEAN_STRATUM_BIN:-/usr/sbin/costean-stratum}
+D=${COSTEAN_STRATUM_DIR:-/tmp/costean-stratum}
+INTERVAL=${COSTEAN_STRATUM_INTERVAL:-5}
+mkdir -p "$D"
+
+proxy_alive() {
+	_pid=$(cat "$D/p$1.pid" 2>/dev/null)
+	case $_pid in ''|*[!0-9]*) return 1 ;; esac
+	kill -0 "$_pid" 2>/dev/null || return 1
+	case "$(tr '\0' ' ' < /proc/$_pid/cmdline 2>/dev/null)" in
+		*"$BIN "*"--listen 340$1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# stratum+ssl://host:port/path -> host:port (default port 3333)
+hostport() {
+	_u=$(echo "$1" | sed 's|^[A-Za-z0-9+.-]*://||; s|/.*$||')
+	case $_u in *:*) echo "$_u" ;; *) echo "$_u:3333" ;; esac
+}
+
+start_proxy() {
+	n=$1
+	p=$(costean_proxy_get "P${n}_PROTO")
+	up=$(hostport "$(costean_proxy_get "P${n}_UPSTREAM")")
+	set -- "$p" --listen "340$n" --upstream "$up" --status "$D/p$n.status" --label "pool$n"
+	[ "$(costean_proxy_get "P${n}_INSECURE")" = 1 ] && [ "$p" = tls ] && set -- "$@" --insecure
+	if [ "$p" = sv2 ]; then
+		set -- "$@" --authority "$(costean_proxy_get "P${n}_SV2KEY")" --user "$(costean_proxy_get "P${n}_USER")"
+	fi
+	# keep the log small (ramdisk)
+	if [ -f "$D/p$n.log" ] && [ "$(wc -c < "$D/p$n.log")" -gt 32768 ]; then
+		tail -n 60 "$D/p$n.log" > "$D/p$n.log.tmp" && mv "$D/p$n.log.tmp" "$D/p$n.log"
+	fi
+	"$BIN" "$@" </dev/null >/dev/null 2>>"$D/p$n.log" &
+	echo $! > "$D/p$n.pid"
+}
+
+check_all() {
+	for n in 1 2 3; do
+		p=$(costean_proxy_get "P${n}_PROTO")
+		case $p in tls|sv2) ;; *) continue ;; esac
+		proxy_alive $n && continue
+		if [ -f "$D/p$n.started" ]; then
+			r=$(cat "$D/p$n.restarts" 2>/dev/null); case $r in ''|*[!0-9]*) r=0 ;; esac
+			r=$((r + 1))
+			echo "$r" > "$D/p$n.restarts"
+			date +%s > "$D/p$n.last_restart"
+			echo "$(date '+%Y-%m-%d %H:%M:%S') monitor: pool$n proxy was not running, restart #$r" >> "$D/p$n.log"
+		else
+			date +%s > "$D/p$n.started"
+			echo 0 > "$D/p$n.restarts"
+		fi
+		start_proxy $n
+	done
+}
+
+case "$1" in
+	once) check_all ;;
+	run)
+		rm -f "$D"/p?.started "$D"/p?.restarts "$D"/p?.last_restart
+		while true; do
+			[ -f "$COSTEAN_PROXY_CONF" ] || exit 0
+			check_all
+			sleep "$INTERVAL"
+		done
+		;;
+	*) echo "usage: $0 run|once" >&2; exit 1 ;;
+esac

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Costean OS: vendor phone-home (netmonitor) disabled.
+exit 0

@@ -1,0 +1,183 @@
+#!/bin/sh
+# Costean OS: persist a lifetime Found Blocks counter across cgminer restarts.
+# Polls cgminer-api every INTERVAL seconds. Writes /config only when the
+# session count increases (a new block). A drop to 0 (cgminer restart) is
+# treated as a new session and does not change the lifetime total.
+# Never stores pool passwords. Author: Costean OS
+
+INTERVAL=20
+STATE=/config/costean-blocks.state
+LOG=/config/costean-blocks.log
+SEEN=/tmp/costean-blocks.session
+API_SUM=/tmp/costean-blocks.sum
+API_POOLS=/tmp/costean-blocks.pools
+
+isnum() { case $1 in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+
+# Allow only a conservative set of characters in persisted strings.
+sanitize() {
+	printf '%s' "$1" | sed 's/[^A-Za-z0-9.:/+=_@% ~-]//g'
+}
+
+# Exact key from a cgminer-api line (comma/pipe-separated). First match wins.
+api_val() {
+	# $1=file $2=key
+	awk -v key="$2" '
+		function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+		{
+			n = split($0, p, /[,|]/)
+			for (i = 1; i <= n; i++) {
+				if (index(p[i], "=") == 0) continue
+				k = p[i]; sub(/=.*/, "", k)
+				v = p[i]; sub(/^[^=]*=/, "", v)
+				if (trim(k) == key) { print trim(v); exit }
+			}
+		}
+	' "$1"
+}
+
+# Prefer the first Alive pool URL/user; otherwise the first pool with a URL.
+# Exact "URL" (not "Stratum URL"). Never prints a password.
+pick_pool() {
+	awk '
+		function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+		function parse(line, dest,    n, i, p, k, v) {
+			n = split(line, p, /[,|]/)
+			for (i = 1; i <= n; i++) {
+				if (index(p[i], "=") == 0) continue
+				k = p[i]; sub(/=.*/, "", k)
+				v = p[i]; sub(/^[^=]*=/, "", v)
+				k = trim(k); v = trim(v)
+				if (k != "" && !(k in dest)) dest[k] = v
+			}
+		}
+		BEGIN {
+			pn = 0
+		}
+		{
+			n = split($0, pb, /POOL=/)
+			for (i = 2; i <= n; i++) {
+				delete P
+				parse("POOL=" pb[i], P)
+				url = P["URL"]
+				if (url == "") continue
+				if (url !~ /:[0-9]+$/ && ("Stratum Port" in P) && P["Stratum Port"] ~ /^[0-9]+$/)
+					url = url ":" P["Stratum Port"]
+				user = ("User" in P) ? P["User"] : ""
+				st = ("Status" in P) ? P["Status"] : ""
+				pn++
+				if (st == "Alive") { print url; print user; exit }
+				if (fb_url == "") { fb_url = url; fb_user = user }
+			}
+			if (fb_url != "") { print fb_url; print fb_user }
+		}
+	' "$1"
+}
+
+load_lifetime() {
+	LIFETIME=0
+	if [ -f "$STATE" ]; then
+		# shellcheck: sourced file is written only by this script
+		. "$STATE" 2>/dev/null
+	fi
+	isnum "$LIFETIME" || LIFETIME=0
+}
+
+write_state() {
+	# $1=lifetime $2=ts $3=when $4=pool $5=user $6=delta $7=network
+	dir=$(dirname "$STATE")
+	[ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || return 1
+	umask 022
+	{
+		printf 'LIFETIME=%s\n' "$1"
+		printf 'LAST_EVENT_TS=%s\n' "$2"
+		printf 'LAST_EVENT_WHEN="%s"\n' "$3"
+		printf 'LAST_EVENT_POOL="%s"\n' "$4"
+		printf 'LAST_EVENT_USER="%s"\n' "$5"
+		printf 'LAST_EVENT_DELTA=%s\n' "$6"
+		printf 'LAST_EVENT_NETWORK=%s\n' "$7"
+	} > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+}
+
+append_log() {
+	# one line, no passwords
+	dir=$(dirname "$LOG")
+	[ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || return 1
+	# rotate only when the file has grown large (blocks are rare)
+	if [ -f "$LOG" ]; then
+		sz=$(wc -c < "$LOG" 2>/dev/null)
+		if isnum "$sz" && [ "$sz" -gt 80000 ]; then
+			tail -n 80 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+		fi
+	fi
+	printf '%s\n' "$1" >> "$LOG"
+	sync
+}
+
+poll_once() {
+	sum=$(cgminer-api -o 2>/dev/null) || return 0
+	case $sum in
+		*"Connection refused"*|*"failed"*) return 0 ;;
+		"") return 0 ;;
+	esac
+	printf '%s\n' "$sum" > "$API_SUM"
+	curr=$(api_val "$API_SUM" "Found Blocks")
+	isnum "$curr" || return 0
+	net=$(api_val "$API_SUM" "Network Blocks")
+	isnum "$net" || net=0
+
+	if [ ! -f "$SEEN" ]; then
+		# First observation this boot: baseline only, do not count.
+		echo "$curr" > "$SEEN"
+		return 0
+	fi
+	last=$(cat "$SEEN" 2>/dev/null)
+	isnum "$last" || last=0
+
+	if [ "$curr" -gt "$last" ]; then
+		delta=$((curr - last))
+		echo "$curr" > "$SEEN"
+		load_lifetime
+		LIFETIME=$((LIFETIME + delta))
+		ts=$(date +%s 2>/dev/null)
+		isnum "$ts" || ts=0
+		when=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
+		[ -n "$when" ] || when="unknown"
+		pool=""; user=""
+		pools=$(cgminer-api -o pools 2>/dev/null) || pools=""
+		if [ -n "$pools" ]; then
+			printf '%s\n' "$pools" > "$API_POOLS"
+			# pick_pool prints two lines
+			pu=$(pick_pool "$API_POOLS")
+			pool=$(printf '%s\n' "$pu" | sed -n '1p')
+			user=$(printf '%s\n' "$pu" | sed -n '2p')
+		fi
+		pool=$(sanitize "$pool")
+		user=$(sanitize "$user")
+		when=$(sanitize "$when")
+		write_state "$LIFETIME" "$ts" "$when" "$pool" "$user" "$delta" "$net"
+		append_log "$when  delta=$delta  session=$curr  lifetime=$LIFETIME  pool=$pool  user=$user  network_blocks=$net"
+		# confirm via miner log if the fork printed SOLVED N BLOCK
+		if [ -f /fpgabit/logs/log_current.txt ]; then
+			tail -n 30 /fpgabit/logs/log_current.txt 2>/dev/null | grep -q 'SOLVED' && \
+				append_log "$when  note=cgminer log contained SOLVED (confirmation)"
+		fi
+		sync
+	elif [ "$curr" -lt "$last" ]; then
+		# cgminer restarted (session counter reset). New baseline, no lifetime change, no NAND write.
+		echo "$curr" > "$SEEN"
+	fi
+	# curr == last: nothing to do
+	return 0
+}
+
+case $1 in
+	once) poll_once; exit 0 ;;
+	stop) exit 0 ;;
+esac
+
+# default: loop
+while true; do
+	poll_once
+	sleep "$INTERVAL"
+done

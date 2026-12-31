@@ -1,0 +1,494 @@
+#!/bin/sh
+# Costean OS: Standby, Resume, and Safe Shut down state machine.
+# BusyBox / POSIX sh compatible. Original implementation.
+
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+
+CTRL_ETC=/etc/costean/power_ctrl.conf
+CTRL_CFG=/config/costean-power-ctrl.conf
+SCHED_ETC=/etc/costean/sched.conf
+SCHED_CFG=/config/costean-sched.conf
+
+STATE_FILE=/tmp/costean-power.state
+EVENT_LOG=/tmp/costean-events.log
+EVENT_PERSIST=/config/costean-events.log
+COOL_PID=/var/run/costean-cool.pid
+HW_LOG=/tmp/costean-power-hw.log
+OVERRIDE_FILE=/tmp/costean-sched.override
+TEMP_OVERRIDE=/tmp/costean-temp-override
+
+# Allow mock/test overrides of paths via COSTEAN_ROOT
+if [ -n "$COSTEAN_ROOT" ]; then
+	CTRL_ETC="$COSTEAN_ROOT/etc/costean/power_ctrl.conf"
+	CTRL_CFG="$COSTEAN_ROOT/config/costean-power-ctrl.conf"
+	SCHED_ETC="$COSTEAN_ROOT/etc/costean/sched.conf"
+	SCHED_CFG="$COSTEAN_ROOT/config/costean-sched.conf"
+	STATE_FILE="$COSTEAN_ROOT/tmp/costean-power.state"
+	EVENT_LOG="$COSTEAN_ROOT/tmp/costean-events.log"
+	EVENT_PERSIST="$COSTEAN_ROOT/config/costean-events.log"
+	COOL_PID="$COSTEAN_ROOT/tmp/costean-cool.pid"
+	HW_LOG="$COSTEAN_ROOT/tmp/costean-power-hw.log"
+	OVERRIDE_FILE="$COSTEAN_ROOT/tmp/costean-sched.override"
+	TEMP_OVERRIDE="$COSTEAN_ROOT/tmp/costean-temp-override"
+fi
+
+is_int() { case $1 in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+
+jesc() {
+	printf '%s' "$1" | tr -d '\n\r\t' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+load_ctrl() {
+	RAIL_OFF_METHOD=loadfpga
+	COOL_TARGET_C=40
+	COOL_FALLBACK_SECS=180
+	COOL_FAN_PWM=100
+	[ -f "$CTRL_ETC" ] && . "$CTRL_ETC" 2>/dev/null
+	[ -f "$CTRL_CFG" ] && . "$CTRL_CFG" 2>/dev/null
+	case "$RAIL_OFF_METHOD" in
+		loadfpga|cgminer_only) ;;
+		*) RAIL_OFF_METHOD=loadfpga ;;
+	esac
+	is_int "$COOL_TARGET_C" || COOL_TARGET_C=40
+	[ "$COOL_TARGET_C" -lt 25 ] && COOL_TARGET_C=25
+	[ "$COOL_TARGET_C" -gt 65 ] && COOL_TARGET_C=65
+	is_int "$COOL_FALLBACK_SECS" || COOL_FALLBACK_SECS=180
+	[ "$COOL_FALLBACK_SECS" -lt 5 ] && COOL_FALLBACK_SECS=5
+	[ "$COOL_FALLBACK_SECS" -gt 600 ] && COOL_FALLBACK_SECS=600
+	is_int "$COOL_FAN_PWM" || COOL_FAN_PWM=100
+	[ "$COOL_FAN_PWM" -lt 50 ] && COOL_FAN_PWM=50
+	[ "$COOL_FAN_PWM" -gt 100 ] && COOL_FAN_PWM=100
+}
+
+load_tz() {
+	TZ_NAME="America/Toronto"
+	TZ_POSIX="EST5EDT,M3.2.0,M11.1.0"
+	[ -f "$SCHED_ETC" ] && . "$SCHED_ETC" 2>/dev/null
+	[ -f "$SCHED_CFG" ] && . "$SCHED_CFG" 2>/dev/null
+	export TZ="$TZ_POSIX"
+}
+
+now_str() {
+	load_tz
+	date '+%Y-%m-%d %H:%M:%S %Z'
+}
+
+log_event() {
+	load_tz
+	_ts=$(date '+%Y-%m-%d %H:%M:%S %Z')
+	_line="$_ts  $1"
+	mkdir -p "$(dirname "$EVENT_LOG")" 2>/dev/null || true
+	printf '%s\n' "$_line" >> "$EVENT_LOG"
+	_n=$(wc -l < "$EVENT_LOG" 2>/dev/null)
+	_n=$(echo "$_n")
+	if is_int "$_n" && [ "$_n" -gt 120 ]; then
+		tail -n 120 "$EVENT_LOG" > "$EVENT_LOG.tmp" && mv "$EVENT_LOG.tmp" "$EVENT_LOG"
+	fi
+	if [ -d "$(dirname "$EVENT_PERSIST")" ]; then
+		tail -n 60 "$EVENT_LOG" > "$EVENT_PERSIST.tmp" 2>/dev/null && mv "$EVENT_PERSIST.tmp" "$EVENT_PERSIST" 2>/dev/null || true
+	fi
+}
+
+load_state() {
+	STATE=mining
+	REASON=""
+	SINCE=""
+	UNTIL=""
+	UNTIL_EPOCH=0
+	COOL_TEMP=""
+	COOL_REMAINING=""
+	COOL_SOURCE=""
+	COOL_START_TEMP=""
+	RAIL_CUT=0
+	[ -f "$STATE_FILE" ] && . "$STATE_FILE" 2>/dev/null
+}
+
+write_state() {
+	mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+	cat > "$STATE_FILE.tmp" <<EOF
+STATE="$STATE"
+REASON="$REASON"
+SINCE="$SINCE"
+UNTIL="$UNTIL"
+UNTIL_EPOCH=$UNTIL_EPOCH
+COOL_TEMP="$COOL_TEMP"
+COOL_REMAINING="$COOL_REMAINING"
+COOL_SOURCE="$COOL_SOURCE"
+COOL_START_TEMP="$COOL_START_TEMP"
+RAIL_CUT=$RAIL_CUT
+EOF
+	mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+stop_cool_loop() {
+	if [ -f "$COOL_PID" ]; then
+		_p=$(cat "$COOL_PID" 2>/dev/null)
+		if is_int "$_p" && kill -0 "$_p" 2>/dev/null; then
+			kill "$_p" 2>/dev/null || true
+		fi
+		rm -f "$COOL_PID"
+	fi
+}
+
+read_cgminer_max_temp() {
+	if [ -n "$COSTEAN_ROOT" ] && [ -f "$TEMP_OVERRIDE" ]; then
+		cat "$TEMP_OVERRIDE" 2>/dev/null
+		return 0
+	fi
+	_st=$(cgminer-api -o stats 2>/dev/null || true)
+	[ -n "$_st" ] || return 1
+	echo "$_st" | grep -q 'Connection refused' && return 1
+	printf '%s' "$_st" | awk '
+		function trim(s){gsub(/^[ \t]+|[ \t]+$/,"",s);return s}
+		BEGIN { max=-999 }
+		{
+			n=split($0,p,/[,|]/)
+			for(i=1;i<=n;i++){
+				if(index(p[i],"=")==0) continue
+				k=p[i]; sub(/=.*/,"",k); k=trim(k)
+				v=p[i]; sub(/^[^=]*=/,"",v); v=trim(v)
+				if(k ~ /^temp[0-9]+$/ && v ~ /^[0-9]+(\.[0-9]+)?$/){
+					val=v+0
+					if(val>0 && val<150 && val>max) max=val
+				}
+			}
+		}
+		END { if(max>0) printf "%d", max }
+	'
+}
+
+read_live_cool_temp() {
+	if [ -f "$TEMP_OVERRIDE" ]; then
+		_v=$(cat "$TEMP_OVERRIDE" 2>/dev/null | tr -cd '0-9')
+		if is_int "$_v" && [ "$_v" -gt 0 ] && [ "$_v" -lt 150 ]; then
+			printf '%s' "$_v"
+			return 0
+		fi
+		return 1
+	fi
+	_t=$(read_cgminer_max_temp 2>/dev/null || true)
+	if is_int "$_t" && [ "$_t" -gt 0 ]; then
+		printf '%s' "$_t"
+		return 0
+	fi
+	return 1
+}
+
+set_fans_pwm() {
+	_pwm=$1
+	is_int "$_pwm" || _pwm=100
+	if [ -n "$COSTEAN_ROOT" ]; then
+		echo "$(date +%s) changePWM $_pwm $_pwm" >> "$HW_LOG"
+		return 0
+	fi
+	if [ -x /usr/bin/changePWM ]; then
+		/usr/bin/changePWM "$_pwm" "$_pwm" >> "$HW_LOG" 2>&1 || true
+	fi
+}
+
+stop_cgminer() {
+	if [ -n "$COSTEAN_ROOT" ]; then
+		echo "$(date +%s) stop_cgminer" >> "$HW_LOG"
+		return 0
+	fi
+	cgminer-api -o quit >/dev/null 2>&1 || true
+	_i=0
+	while [ "$_i" -lt 4 ]; do
+		pidof cgminer >/dev/null 2>&1 || break
+		sleep 1
+		_i=$((_i + 1))
+	done
+	killall cgminer >/dev/null 2>&1 || true
+	sleep 1
+	killall -9 cgminer >/dev/null 2>&1 || true
+	killall -9 loadfpga >/dev/null 2>&1 || true
+}
+
+# Isolated, config-switchable hashboard rail power-off step.
+# Default (loadfpga): stock loadfpga 0 1300 (chain reset -> PSU I2C off -> PS_EN gpio974=1).
+rail_off() {
+	load_ctrl
+	case "$RAIL_OFF_METHOD" in
+		cgminer_only)
+			RAIL_CUT=0
+			log_event "[power] Rail power-off skipped (RAIL_OFF_METHOD=cgminer_only); cgminer stopped only"
+			return 0
+			;;
+		loadfpga|*)
+			if [ -n "$COSTEAN_ROOT" ]; then
+				echo "$(date +%s) loadfpga 0 1300" >> "$HW_LOG"
+				RAIL_CUT=1
+				return 0
+			fi
+			if [ -x /usr/bin/loadfpga ]; then
+				/usr/bin/loadfpga 0 1300 >> "$HW_LOG" 2>&1 || true
+				RAIL_CUT=1
+			else
+				RAIL_CUT=0
+				log_event "[power] WARNING: /usr/bin/loadfpga missing; cgminer stopped only"
+			fi
+			;;
+	esac
+}
+
+start_mining_hw() {
+	if [ -n "$COSTEAN_ROOT" ]; then
+		echo "$(date +%s) cgminer.sh start" >> "$HW_LOG"
+		return 0
+	fi
+	if [ -x /etc/init.d/cgminer.sh ]; then
+		/etc/init.d/cgminer.sh start >/dev/null 2>&1 &
+	fi
+}
+
+do_standby() {
+	_reason="${1:-manual}"
+	_until="${2:-}"
+	_until_ep="${3:-0}"
+	is_int "$_until_ep" || _until_ep=0
+
+	load_ctrl
+	stop_cool_loop
+	load_state
+
+	if [ "$STATE" = "standby" ] && [ "$REASON" = "$_reason" ] && [ "$UNTIL" = "$_until" ]; then
+		return 0
+	fi
+
+	stop_cgminer
+	rail_off
+
+	STATE=standby
+	REASON="$_reason"
+	SINCE=$(now_str)
+	UNTIL="$_until"
+	UNTIL_EPOCH="$_until_ep"
+	COOL_TEMP=""
+	COOL_REMAINING=""
+	COOL_SOURCE=""
+	COOL_START_TEMP=""
+	write_state
+
+	if [ -n "$_until" ]; then
+		log_event "[power] Standby entered ($_reason, until $_until) — cgminer stopped, rail_off=$RAIL_OFF_METHOD"
+	else
+		log_event "[power] Standby entered ($_reason) — cgminer stopped, rail_off=$RAIL_OFF_METHOD"
+	fi
+}
+
+do_resume() {
+	_reason="${1:-manual}"
+	stop_cool_loop
+	load_state
+
+	if [ "$_reason" = "manual" ] && [ "$REASON" = "schedule" ] && is_int "$UNTIL_EPOCH" && [ "$UNTIL_EPOCH" -gt 0 ]; then
+		echo "$UNTIL_EPOCH" > "$OVERRIDE_FILE"
+	elif [ "$_reason" = "schedule" ]; then
+		rm -f "$OVERRIDE_FILE"
+	fi
+
+	STATE=mining
+	REASON="$_reason"
+	SINCE=$(now_str)
+	UNTIL=""
+	UNTIL_EPOCH=0
+	COOL_TEMP=""
+	COOL_REMAINING=""
+	COOL_SOURCE=""
+	COOL_START_TEMP=""
+	RAIL_CUT=0
+	write_state
+
+	log_event "[power] Mining resumed ($_reason) — starting loadfpga 1 + cgminer"
+	start_mining_hw
+}
+
+do_cool_loop() {
+	load_ctrl
+	echo $$ > "$COOL_PID"
+
+	_start_ep=$(date +%s)
+	_below_count=0
+
+	while true; do
+		load_state
+		[ "$STATE" = "cooling" ] || break
+
+		# Keep fans forced high throughout cooldown — never turn fans off while warm
+		set_fans_pwm "$COOL_FAN_PWM"
+
+		_now=$(date +%s)
+		_elapsed=$((_now - _start_ep))
+		_t=$(read_live_cool_temp 2>/dev/null || true)
+
+		if is_int "$_t" && [ "$_t" -gt 0 ]; then
+			COOL_TEMP="$_t"
+			COOL_SOURCE="live"
+			COOL_REMAINING=""
+			write_state
+			if [ "$_t" -le "$COOL_TARGET_C" ]; then
+				_below_count=$((_below_count + 1))
+				if [ "$_below_count" -ge 2 ]; then
+					STATE=safe_unplug
+					SINCE=$(now_str)
+					COOL_REMAINING=0
+					write_state
+					log_event "[power] Cool-down complete (chip temp ${_t}C <= ${COOL_TARGET_C}C) — SAFE TO UNPLUG"
+					break
+				fi
+			else
+				_below_count=0
+			fi
+		else
+			COOL_TEMP=""
+			COOL_SOURCE="fallback"
+			_rem=$((COOL_FALLBACK_SECS - _elapsed))
+			[ "$_rem" -lt 0 ] && _rem=0
+			COOL_REMAINING="$_rem"
+			write_state
+			if [ "$_elapsed" -ge "$COOL_FALLBACK_SECS" ]; then
+				STATE=safe_unplug
+				SINCE=$(now_str)
+				COOL_REMAINING=0
+				write_state
+				log_event "[power] Timed cool-down complete (${COOL_FALLBACK_SECS}s at ${COOL_FAN_PWM}% fan) — SAFE TO UNPLUG"
+				break
+			fi
+		fi
+
+		sleep 2
+	done
+
+	rm -f "$COOL_PID"
+}
+
+do_shutdown() {
+	load_ctrl
+	stop_cool_loop
+
+	_pre_temp=$(read_cgminer_max_temp 2>/dev/null || true)
+	stop_cgminer
+	rail_off
+	set_fans_pwm "$COOL_FAN_PWM"
+
+	STATE=cooling
+	REASON=manual
+	SINCE=$(now_str)
+	UNTIL=""
+	UNTIL_EPOCH=0
+	COOL_START_TEMP="$_pre_temp"
+	COOL_TEMP="$_pre_temp"
+	COOL_REMAINING="$COOL_FALLBACK_SECS"
+	COOL_SOURCE="fallback"
+	write_state
+
+	if [ -n "$_pre_temp" ]; then
+		log_event "[power] Safe shut down started (last temp ${_pre_temp}C, target ${COOL_TARGET_C}C, fans ${COOL_FAN_PWM}%, rail_off=$RAIL_OFF_METHOD)"
+	else
+		log_event "[power] Safe shut down started (target ${COOL_TARGET_C}C, fallback ${COOL_FALLBACK_SECS}s, fans ${COOL_FAN_PWM}%, rail_off=$RAIL_OFF_METHOD)"
+	fi
+
+	"$0" cool-loop >/dev/null 2>&1 &
+}
+
+do_boot_init() {
+	if [ ! -f "$EVENT_LOG" ] && [ -s "$EVENT_PERSIST" ]; then
+		cp "$EVENT_PERSIST" "$EVENT_LOG" 2>/dev/null || true
+	fi
+	rm -f "$OVERRIDE_FILE"
+
+	_sched_bin=/usr/sbin/costean-sched
+	[ -n "$COSTEAN_ROOT" ] && _sched_bin="$COSTEAN_ROOT/usr/sbin/costean-sched"
+	if [ -x "$_sched_bin" ]; then
+		_chk=$("$_sched_bin" check-now 2>/dev/null || true)
+		case "$_chk" in
+			ACTIVE\ *)
+				_until_ep=$(printf '%s' "$_chk" | awk '{print $2}')
+				_until_str=$(printf '%s' "$_chk" | cut -d' ' -f3-)
+				load_ctrl
+				STATE=standby
+				REASON=schedule
+				SINCE=$(now_str)
+				UNTIL="$_until_str"
+				UNTIL_EPOCH="${_until_ep:-0}"
+				COOL_TEMP=""
+				COOL_REMAINING=""
+				COOL_SOURCE=""
+				COOL_START_TEMP=""
+				RAIL_CUT=1
+				write_state
+				log_event "[power] Booted inside standby schedule window (until $_until_str) — staying in standby"
+				return 0
+				;;
+		esac
+	fi
+
+	STATE=mining
+	REASON=boot
+	SINCE=$(now_str)
+	UNTIL=""
+	UNTIL_EPOCH=0
+	COOL_TEMP=""
+	COOL_REMAINING=""
+	COOL_SOURCE=""
+	COOL_START_TEMP=""
+	RAIL_CUT=0
+	write_state
+	log_event "[power] Booted in mining mode"
+}
+
+do_status_json() {
+	load_ctrl
+	load_state
+	load_tz
+	_local_time=$(date '+%a %Y-%m-%d %H:%M:%S %Z')
+	_sched_bin=/usr/sbin/costean-sched
+	[ -n "$COSTEAN_ROOT" ] && _sched_bin="$COSTEAN_ROOT/usr/sbin/costean-sched"
+	_next="Schedule disabled"
+	if [ -x "$_sched_bin" ]; then
+		_next=$("$_sched_bin" next-change 2>/dev/null || echo "Schedule disabled")
+	fi
+
+	_ct="null"
+	is_int "$COOL_TEMP" && _ct="$COOL_TEMP"
+	_cr="null"
+	is_int "$COOL_REMAINING" && _cr="$COOL_REMAINING"
+	_cst="null"
+	is_int "$COOL_START_TEMP" && _cst="$COOL_START_TEMP"
+
+	printf '{"state":"%s","reason":"%s","since":"%s","until":"%s","until_epoch":%s,"cool_temp":%s,"cool_start_temp":%s,"cool_target_c":%s,"cool_remaining":%s,"cool_fallback_secs":%s,"cool_fan_pwm":%s,"cool_source":"%s","rail_off_method":"%s","rail_cut":%s,"next_change":"%s","local_time":"%s","events":[' \
+		"$(jesc "$STATE")" "$(jesc "$REASON")" "$(jesc "$SINCE")" "$(jesc "$UNTIL")" "${UNTIL_EPOCH:-0}" \
+		"$_ct" "$_cst" "$COOL_TARGET_C" "$_cr" "$COOL_FALLBACK_SECS" "$COOL_FAN_PWM" \
+		"$(jesc "$COOL_SOURCE")" "$(jesc "$RAIL_OFF_METHOD")" "${RAIL_CUT:-0}" \
+		"$(jesc "$_next")" "$(jesc "$_local_time")"
+
+	if [ -f "$EVENT_LOG" ]; then
+		tail -n 50 "$EVENT_LOG" | awk '
+			BEGIN { first=1 }
+			{
+				gsub(/\\/, "\\\\")
+				gsub(/"/, "\\\"")
+				gsub(/\r/, "")
+				if (!first) printf ","
+				printf "\"%s\"", $0
+				first=0
+			}
+		'
+	fi
+	printf ']}\n'
+}
+
+case "$1" in
+	standby)   do_standby "$2" "$3" "$4" ;;
+	resume)    do_resume "$2" ;;
+	shutdown)  do_shutdown ;;
+	cool-loop) do_cool_loop ;;
+	boot-init) do_boot_init ;;
+	status)    do_status_json ;;
+	log)       shift; log_event "$*" ;;
+	*)
+		echo "Usage: $0 {standby|resume|shutdown|boot-init|status|log}" >&2
+		exit 1
+		;;
+esac
+exit 0

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Author: Costean OS
+case "$1" in
+  start) echo -n "Costean diagnostics: "; ( /usr/sbin/costean-diag run >/dev/null 2>&1 & ); echo started. ;;
+  *) ;;
+esac
+exit 0

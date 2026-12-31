@@ -1,0 +1,173 @@
+#!/bin/sh
+# Costean OS: 60-second hashrate/temp/fan/share sampler.
+# Ring buffer in /tmp (24 h, 1440 points). Persist to /config at most once
+# an hour (and on "persist") so a reboot keeps history without wearing NAND.
+
+INTERVAL=60
+MAXPTS=1440
+RING=/tmp/costean-sample.ring
+HIST=/config/costean-sample.hist
+PERSIST_STAMP=/tmp/costean-sample.persist
+PROFIT_CACHE=/tmp/costean-profit.cache
+PROFIT_STAMP=/tmp/costean-profit.stamp
+
+. /usr/lib/costean/https.sh
+
+is_int() { case $1 in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+
+load_ring() {
+	if [ ! -f "$RING" ] && [ -s "$HIST" ]; then
+		cp "$HIST" "$RING" 2>/dev/null || true
+	fi
+	[ -f "$RING" ] || : > "$RING"
+}
+
+trim_ring() {
+	n=$(wc -l < "$RING" 2>/dev/null)
+	n=$(echo $n)
+	is_int "$n" || return 0
+	if [ "$n" -gt "$MAXPTS" ]; then
+		extra=$((n - MAXPTS))
+		# BusyBox tail supports -n. Skip the oldest lines.
+		tail -n "$MAXPTS" "$RING" > "$RING.tmp" && mv "$RING.tmp" "$RING"
+	fi
+}
+
+persist_ring() {
+	[ -f "$RING" ] || return 0
+	mkdir -p /config
+	cp "$RING" "$HIST.tmp" 2>/dev/null || return 0
+	mv "$HIST.tmp" "$HIST"
+	sync
+	echo "$(date +%s)" > "$PERSIST_STAMP"
+}
+
+maybe_persist() {
+	now=$(date +%s)
+	last=0
+	[ -f "$PERSIST_STAMP" ] && last=$(cat "$PERSIST_STAMP" 2>/dev/null)
+	is_int "$last" || last=0
+	if [ $((now - last)) -ge 3600 ]; then
+		persist_ring
+	fi
+}
+
+# One compact sample line. Missing temps are a dash.
+sample_once() {
+	ts=$(date +%s)
+	sum=$(cgminer-api -o 2>/dev/null)
+	stats=$(cgminer-api -o stats 2>/dev/null)
+	pools=$(cgminer-api -o pools 2>/dev/null)
+	echo "$sum" | grep -q 'Connection refused' && sum=""
+	echo "$stats" | grep -q 'Connection refused' && stats=""
+	echo "$pools" | grep -q 'Connection refused' && pools=""
+
+	line=$(SUM="$sum" STATS="$stats" POOLS="$pools" TS="$ts" awk '
+		function trim(s){gsub(/^[ \t]+|[ \t]+$/,"",s);return s}
+		function isnum(s){return (s ~ /^[+-]?[0-9]+([.][0-9]*)?$/)}
+		function parse(line, dest,    n,i,p,k,v){
+			n=split(line,p,/[,|]/)
+			for(i=1;i<=n;i++){
+				if(index(p[i],"=")==0) continue
+				k=p[i]; sub(/=.*/,"",k)
+				v=p[i]; sub(/^[^=]*=/,"",v)
+				k=trim(k); v=trim(v)
+				if(k=="" ) continue
+				if(!(k in dest)) dest[k]=v
+			}
+		}
+		BEGIN {
+			parse(ENVIRON["SUM"], S)
+			parse(ENVIRON["STATS"], T)
+			mhs5=isnum(S["MHS 5s"])?S["MHS 5s"]:0
+			mhsav=isnum(S["MHS av"])?S["MHS av"]:0
+			t0="-"; t1="-"
+			if(isnum(trim(T["temp1"]))) t0=trim(T["temp1"])
+			if(isnum(trim(T["temp2"]))) t1=trim(T["temp2"])
+			f0=isnum(T["fan1"])?int(T["fan1"]+0):0
+			f1=isnum(T["fan2"])?int(T["fan2"]+0):0
+			# Difficulty Accepted per pool, in listed order (up to 3).
+			d0=0; d1=0; d2=0
+			pn=split(ENVIRON["POOLS"], pb, /POOL=/)
+			idx=0
+			for(i=2;i<=pn && idx<3;i++){
+				delete P
+				parse("POOL=" pb[i], P)
+				if(P["URL"]=="") continue
+				v=isnum(P["Difficulty Accepted"])?P["Difficulty Accepted"]:0
+				if(idx==0) d0=v
+				else if(idx==1) d1=v
+				else d2=v
+				idx++
+			}
+			printf "%s %s %s %s %s %s %s %s %s %s\n", ENVIRON["TS"], mhs5, mhsav, t0, t1, f0, f1, d0, d1, d2
+		}
+	')
+	[ -n "$line" ] || line="$ts 0 0 - - 0 0 0 0 0"
+	load_ring
+	echo "$line" >> "$RING"
+	trim_ring
+	maybe_persist
+}
+
+# Opt-in price/difficulty refresh, at most every 30 minutes.
+fetch_profit() {
+	PROFIT_ENABLED=0
+	CURRENCY=CAD
+	[ -f /etc/costean/power.conf ] && . /etc/costean/power.conf 2>/dev/null
+	[ -f /config/costean-power.conf ] && . /config/costean-power.conf 2>/dev/null
+	[ "$PROFIT_ENABLED" = "1" ] || return 0
+	now=$(date +%s)
+	last=0
+	[ -f "$PROFIT_STAMP" ] && last=$(cat "$PROFIT_STAMP" 2>/dev/null)
+	is_int "$last" || last=0
+	if [ $((now - last)) -lt 1800 ] && [ -s "$PROFIT_CACHE" ]; then
+		return 0
+	fi
+	cur=$(printf '%s' "$CURRENCY" | tr 'A-Z' 'a-z')
+	[ -n "$cur" ] || cur=cad
+	# Two small public JSON endpoints. Failures are cached so the UI can
+	# fall back to the manual revenue field.
+	px=$(costean_curl --max-time 20 -sS "https://api.coingecko.com/api/v3/simple/price?ids=litecoin,dogecoin&vs_currencies=${cur}" 2>/tmp/costean-profit.err)
+	px_rc=$?
+	diff=$(costean_curl --max-time 20 -sS "https://api.blockchair.com/litecoin/stats" 2>>/tmp/costean-profit.err)
+	diff_rc=$?
+	# Extract numbers with sed (no python on the miner).
+	ltc=$(printf '%s' "$px" | sed -n 's/.*"litecoin":{[^}]*"'"$cur"'":\([0-9.]*\).*/\1/p')
+	doge=$(printf '%s' "$px" | sed -n 's/.*"dogecoin":{[^}]*"'"$cur"'":\([0-9.]*\).*/\1/p')
+	# blockchair: "difficulty":123
+	ldiff=$(printf '%s' "$diff" | sed -n 's/.*"difficulty":\([0-9.]*\).*/\1/p' | sed -n '1p')
+	ok=0
+	err=""
+	if [ "$px_rc" -ne 0 ] || [ "$diff_rc" -ne 0 ]; then
+		err="https fetch failed"
+	fi
+	if [ -n "$ltc" ] && [ -n "$ldiff" ]; then
+		ok=1
+		err=""
+	elif [ -z "$err" ]; then
+		err="could not parse price or difficulty"
+	fi
+	# Escape err for JSON (no quotes inside our fixed strings).
+	printf '{"ok":%s,"ts":%s,"currency":"%s","ltc_price":%s,"doge_price":%s,"ltc_diff":%s,"err":"%s"}\n' \
+		"$ok" "$now" "$cur" \
+		"${ltc:-null}" "${doge:-null}" "${ldiff:-null}" "$err" \
+		> "$PROFIT_CACHE"
+	echo "$now" > "$PROFIT_STAMP"
+}
+
+case ${1:-run} in
+	tick|once|now) load_ring; sample_once; fetch_profit ;;
+	persist) persist_ring ;;
+	fetch-profit) fetch_profit ;;
+	run|start|"")
+		load_ring
+		while true; do
+			sample_once
+			fetch_profit
+			sleep "$INTERVAL"
+		done
+		;;
+	*) echo "Usage: $0 {run|tick|persist|fetch-profit}"; exit 1 ;;
+esac
+exit 0

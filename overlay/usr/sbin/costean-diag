@@ -1,0 +1,159 @@
+#!/bin/sh
+# Costean OS: read-only diagnostics. "snap" prints a report; "run" appends reports to the SD card.
+# Pool passwords are masked in the cgminer.conf dump; only URLs are listed in the clear.
+. /usr/lib/costean/pools.sh
+
+# First cgminer PID (not the init script). BusyBox ps.
+cgminer_pid() {
+	ps | awk '
+		/cgminer/ && !/cgminer\.sh/ && !/awk/ {
+			print $1
+			exit
+		}
+	'
+}
+
+sanitized_conf() {
+	if [ ! -f /config/cgminer.conf ]; then
+		echo "(missing /config/cgminer.conf)"
+		return
+	fi
+	# Mask pass/password values. Leave url, quota, d=, and other hints intact.
+	sed -e 's/\("pass"\)[ \t]*:[ \t]*"[^"]*"/\1 : "****"/g' \
+	    -e 's/\("password"\)[ \t]*:[ \t]*"[^"]*"/\1 : "****"/g' \
+	    /config/cgminer.conf
+}
+
+api_cmd() {
+	# Minimal dump: first 4000 bytes, no NUL. Connection errors become a one-liner.
+	_out=$(cgminer-api -o "$1" 2>&1) || true
+	echo "$_out" | dd bs=4000 count=1 2>/dev/null
+	echo
+}
+
+snap() {
+	echo "=== $(date) uptime: $(cut -d' ' -f1 /proc/uptime)s"
+	echo "--- costean-config"; cat /tmp/costean-config.state 2>/dev/null
+	echo "--- mounts"; grep -E ' /config | /data | /sdcard | / ' /proc/mounts
+	echo "--- mtd"; cat /proc/mtd
+	echo "--- config dir"; ls -l /config 2>&1 | head -n 30
+	echo "--- pool urls in /config/cgminer.conf"; costean_list_pool_urls
+	echo "--- /config/cgminer.conf (passwords masked)"
+	sanitized_conf
+	echo "--- stratum proxy (costean.15; V1+TLS / V2 pools)"
+	if [ -f /config/costean-proxy.conf ]; then
+		cat /config/costean-proxy.conf
+		/etc/init.d/costean-stratum status 2>/dev/null | sed 's/^/monitor=/'
+		for _n in 1 2 3; do
+			[ -f /tmp/costean-stratum/p$_n.status ] || continue
+			echo "pool$_n: $(tr '\n' ' ' < /tmp/costean-stratum/p$_n.status) restarts=$(cat /tmp/costean-stratum/p$_n.restarts 2>/dev/null)"
+			tail -n 5 /tmp/costean-stratum/p$_n.log 2>/dev/null
+		done
+	else
+		echo "(all pools V1, no proxy)"
+	fi
+	echo "--- cgminer command line"
+	_pid=$(cgminer_pid)
+	if [ -n "$_pid" ] && [ -r /proc/$_pid/cmdline ]; then
+		echo "pid=$_pid"
+		tr '\000' ' ' < /proc/$_pid/cmdline
+		echo
+	else
+		echo "(cgminer not running or /proc/PID/cmdline unreadable)"
+	fi
+	echo "--- processes"; ps | grep -E 'cgminer|loadfpga|lighttpd|monitorcg|poolConnect|costean' | grep -v grep
+	echo "--- kernel messages"; dmesg | grep -iE 'ubi|nand|fpga|watchdog|wdt|reboot|panic|oops|i2c|emac|mmc' | tail -40
+	echo "--- costean-blocks"; cat /config/costean-blocks.state 2>&1; echo "--- blocks log tail"; tail -n 8 /config/costean-blocks.log 2>&1
+	echo "--- costean-alerts (webhook masked)"
+	if [ -f /config/costean-alerts.conf ]; then
+		sed -e 's/^WEBHOOK=.*/WEBHOOK=***/' /config/costean-alerts.conf
+	else
+		echo "(no /config/costean-alerts.conf)"
+	fi
+	if [ -f /var/run/costean-alerts.pid ] && kill -0 "$(cat /var/run/costean-alerts.pid 2>/dev/null)" 2>/dev/null; then
+		echo "alerts_daemon=running pid=$(cat /var/run/costean-alerts.pid)"
+	else
+		echo "alerts_daemon=stopped"
+	fi
+	echo "https_helper=$([ -x /usr/sbin/costean-https ] && echo present || echo missing) cacert=$([ -s /etc/costean/cacert.pem ] && echo present || echo missing)"
+	echo "--- resolv.conf"
+	if [ -f /etc/resolv.conf ]; then
+		cat /etc/resolv.conf
+	else
+		echo "(missing /etc/resolv.conf — DHCP has not written DNS servers yet)"
+	fi
+	echo "--- DNS discord.com"
+	# Timeout-bounded lookup; never prints a URL. Prefer our helper (has a deadline).
+	if [ -x /usr/sbin/costean-https ]; then
+		/usr/sbin/costean-https --max-time 5 resolve discord.com 2>&1 || true
+	elif [ -x /usr/bin/nslookup ]; then
+		nslookup discord.com 2>&1 | head -n 12
+	else
+		echo "(no DNS lookup tool)"
+	fi
+	echo "--- last webhook attempts (URL path never stored; HTTP status and client error)"
+	if [ -f /tmp/costean-alert-last.reason ]; then
+		echo "last_reason=$(cat /tmp/costean-alert-last.reason)"
+	else
+		echo "last_reason=(none yet)"
+	fi
+	if [ -f /tmp/costean-alert-http.log ]; then
+		# Sanitize again in case an older build leaked a URL into the log.
+		sed -e 's#https://[^[:space:]]*#https://***#g' -e 's#http://[^[:space:]]*#http://***#g' 			/tmp/costean-alert-http.log
+	else
+		echo "(no /tmp/costean-alert-http.log — no test or alert has been attempted since boot)"
+	fi
+	if [ -f /tmp/costean-alert-http.err ]; then
+		echo "last_client_stderr:"
+		tr -d '\r' < /tmp/costean-alert-http.err | head -c 400 | sed 			-e 's#https://[^[:space:]]*#https://***#g' 			-e 's#http://[^[:space:]]*#http://***#g'
+		echo
+	fi
+	echo "--- costean-power & schedule"
+	[ -f /tmp/costean-power.state ] && cat /tmp/costean-power.state || echo "(no power state)"
+	[ -f /config/costean-power-ctrl.conf ] && cat /config/costean-power-ctrl.conf || echo "(default power-ctrl)"
+	[ -f /config/costean-sched.conf ] && cat /config/costean-sched.conf || echo "(default schedule)"
+	if [ -f /var/run/costean-sched.pid ] && kill -0 "$(cat /var/run/costean-sched.pid 2>/dev/null)" 2>/dev/null; then
+		echo "sched_daemon=running pid=$(cat /var/run/costean-sched.pid)"
+	else
+		echo "sched_daemon=stopped"
+	fi
+	[ -f /tmp/costean-events.log ] && tail -n 30 /tmp/costean-events.log || echo "(no events yet)"
+	echo "--- costean-sample"
+	if [ -f /var/run/costean-sample.pid ] && kill -0 "$(cat /var/run/costean-sample.pid 2>/dev/null)" 2>/dev/null; then
+		echo "sample_daemon=running pid=$(cat /var/run/costean-sample.pid)"
+	else
+		echo "sample_daemon=stopped"
+	fi
+	if [ -f /tmp/costean-sample.ring ]; then
+		echo "ring_lines=$(wc -l < /tmp/costean-sample.ring) ring_bytes=$(wc -c < /tmp/costean-sample.ring)"
+	else
+		echo "ring=missing"
+	fi
+	if [ -f /config/costean-sample.hist ]; then
+		echo "hist_bytes=$(wc -c < /config/costean-sample.hist)"
+	else
+		echo "hist=missing"
+	fi
+	echo "--- miner log tail"; tail -c 4000 /fpgabit/logs/log_current.txt 2>&1
+	echo "--- cgminer api summary"; api_cmd summary
+	echo "--- cgminer api config"; api_cmd config
+	echo "--- cgminer api pools"; api_cmd pools
+	echo "--- cgminer api stats (truncated)"; api_cmd stats
+}
+
+case "$1" in
+  snap) snap ;;
+  run)
+	grep -q ' /sdcard ' /proc/mounts || exit 0
+	D=/sdcard/costean
+	mkdir -p "$D" || exit 0
+	n=$(cat "$D/bootcount" 2>/dev/null); n=$((n+1)); echo "$n" > "$D/bootcount"
+	rm -f "$D/diag-$((n-5)).txt"
+	for t in 20 70 150 300; do
+		sleep "$t"
+		snap >> "$D/diag-$n.txt" 2>&1
+		sync
+	done ;;
+  *) echo "Usage: $0 {snap|run}"; exit 1 ;;
+esac
+exit 0

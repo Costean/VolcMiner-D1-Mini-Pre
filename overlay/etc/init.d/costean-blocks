@@ -1,0 +1,83 @@
+#!/bin/sh
+# Author: Costean OS
+# Stop only via pidfile and leftover processes whose cmdline contains the
+# daemon path. Never killall by short name: this init script is also named
+# costean-blocks, so killall would SIGKILL the restart mid-flight.
+DAEMON=/usr/sbin/costean-blocks
+NAME=costean-blocks
+PIDFILE=/var/run/costean-blocks.pid
+
+cmdline_of() {
+	[ -r /proc/$1/cmdline ] || return 1
+	tr "\0" " " < /proc/$1/cmdline 2>/dev/null
+}
+
+daemon_pid_alive() {
+	pid=$1
+	case $pid in ""|*[!0-9]*) return 1 ;; esac
+	kill -0 "$pid" 2>/dev/null || return 1
+	cmd=$(cmdline_of "$pid")
+	case $cmd in
+		*"$DAEMON"*) return 0 ;;
+	esac
+	return 1
+}
+
+stop_pid() {
+	pid=$1
+	daemon_pid_alive "$pid" || return 0
+	kill "$pid" 2>/dev/null
+	n=0
+	while [ $n -lt 3 ] && daemon_pid_alive "$pid"; do
+		sleep 1
+		n=$((n + 1))
+	done
+	daemon_pid_alive "$pid" && kill -9 "$pid" 2>/dev/null
+	return 0
+}
+
+kill_leftovers() {
+	self=$$
+	for dir in /proc/[0-9]*; do
+		pid=${dir#/proc/}
+		[ "$pid" = "$self" ] && continue
+		comm=$(cat "$dir/comm" 2>/dev/null) || continue
+		# comm may be the script basename or the interpreter (sh / busybox).
+		case $comm in
+			"$NAME"|sh|busybox|qemu-arm-static|qemu-arm) ;;
+			*) continue ;;
+		esac
+		cmd=$(cmdline_of "$pid") || continue
+		case $cmd in
+			*"/etc/init.d/"*) continue ;;
+			*"$DAEMON"*) stop_pid "$pid" ;;
+		esac
+	done
+}
+
+do_stop() {
+	if [ -f "$PIDFILE" ]; then
+		stop_pid "$(cat "$PIDFILE" 2>/dev/null)"
+		rm -f "$PIDFILE"
+	fi
+	kill_leftovers
+}
+
+do_start() {
+	if [ -f "$PIDFILE" ] && daemon_pid_alive "$(cat "$PIDFILE" 2>/dev/null)"; then
+		return 0
+	fi
+	rm -f "$PIDFILE"
+	kill_leftovers
+	mkdir -p /var/run
+	"$DAEMON" >/dev/null 2>&1 &
+	echo $! > "$PIDFILE"
+}
+
+case "$1" in
+  start) echo -n "Starting $NAME: "; do_start; echo done. ;;
+  stop) echo -n "Stopping $NAME: "; do_stop; echo done. ;;
+  restart) do_stop; do_start ;;
+  *) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+exit 0

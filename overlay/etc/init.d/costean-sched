@@ -1,0 +1,25 @@
+#!/bin/sh
+# Costean OS: on-device standby scheduler daemon (S75costean-sched).
+PID=/var/run/costean-sched.pid
+BIN=/usr/sbin/costean-sched
+
+do_stop() {
+	if [ -f "$PID" ]; then
+		p=$(cat "$PID" 2>/dev/null)
+		[ -n "$p" ] && kill "$p" 2>/dev/null || true
+		rm -f "$PID"
+	fi
+}
+
+do_start() {
+	do_stop
+	"$BIN" daemon >/dev/null 2>&1 &
+}
+
+case "$1" in
+  start)   do_start ;;
+  stop)    do_stop ;;
+  restart) do_stop; do_start ;;
+  *) echo "Usage: $0 {start|stop|restart}" >&2; exit 1 ;;
+esac
+exit 0

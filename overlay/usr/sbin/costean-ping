@@ -1,0 +1,128 @@
+#!/bin/sh
+# Costean OS pool TCP latency probe. Author: Costean OS
+# Measures TCP connect time to each configured pool host:port.
+# Optional ICMP. Writes state + rolling history for the UI.
+
+CONF=/etc/costean/ping.conf
+CONF_OVR=/config/costean-ping.conf
+[ -f "$CONF" ] && . "$CONF"
+[ -f "$CONF_OVR" ] && . "$CONF_OVR"
+
+ENABLED=${ENABLED:-1}
+INTERVAL_SECS=${INTERVAL_SECS:-60}
+CONNECT_TIMEOUT=${CONNECT_TIMEOUT:-3}
+ICMP=${ICMP:-0}
+HISTORY=${HISTORY:-60}
+STATE_FILE=${STATE_FILE:-/tmp/costean-ping.state}
+HISTORY_FILE=${HISTORY_FILE:-/tmp/costean-ping.hist}
+LOG_FILE=${LOG_FILE:-/tmp/costean-ping.log}
+
+log() {
+	ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown)
+	echo "$ts $*" >> "$LOG_FILE" 2>/dev/null
+}
+
+# Parse stratum+tcp://host:port or host:port → host port
+parse_url() {
+	url=$1
+	url=$(echo "$url" | sed 's|^[a-zA-Z0-9+.-]*://||')
+	host=${url%%:*}
+	rest=${url#*:}
+	port=${rest%%/*}
+	port=${port%%\?*}
+	# if no port in URL, default 3333
+	case "$url" in
+		*:*) ;;
+		*) port=3333; host=$url ;;
+	esac
+	echo "$host $port"
+}
+
+# Pool URLs come from /usr/lib/costean/pools.sh (url or quota lines).
+. /usr/lib/costean/pools.sh
+pool_url() { costean_pool_real_url "$1"; }
+
+# Return ms (integer) or -1 on failure.
+# The stock busybox nc has no -z/-w, so use the stock curl (7.29): a telnet://
+# connect, then read curl's time_connect. Unreachable gives 0.000.
+tcp_ms() {
+	host=$1
+	port=$2
+	case $port in ''|*[!0-9]*) echo -1; return 1 ;; esac
+	tc=$(LC_ALL=C curl -s -o /dev/null --connect-timeout "$CONNECT_TIMEOUT" \
+		--max-time $((CONNECT_TIMEOUT + 1)) -w '%{time_connect}' \
+		"telnet://$host:$port" </dev/null 2>/dev/null)
+	ms=$(awk -v t="$tc" 'BEGIN{ if (t == "" || t + 0 <= 0) { print -1 } else { d = t * 1000; if (d < 1) d = 1; printf "%d\n", d } }')
+	echo "$ms"
+	[ "$ms" != "-1" ]
+}
+
+append_hist() {
+	idx=$1
+	ms=$2
+	ts=$(date +%s 2>/dev/null || echo 0)
+	echo "$ts $idx $ms" >> "$HISTORY_FILE"
+	# keep last HISTORY*3 lines (~3 pools)
+	max=$(( HISTORY * 4 ))
+	n=$(wc -l < "$HISTORY_FILE" 2>/dev/null || echo 0)
+	if [ "$n" -gt "$max" ]; then
+		tail -n "$max" "$HISTORY_FILE" > "$HISTORY_FILE.tmp" && mv "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+	fi
+}
+
+probe_all() {
+	: > "$STATE_FILE.$$.tmp"
+	echo "updated=$(date +%s 2>/dev/null || echo 0)" >> "$STATE_FILE.$$.tmp"
+	i=0
+	while [ $i -le 2 ]; do
+		url=$(pool_url $i)
+		if [ -z "$url" ]; then
+			echo "pool${i}_ms=" >> "$STATE_FILE.$$.tmp"
+			echo "pool${i}_status=empty" >> "$STATE_FILE.$$.tmp"
+			echo "pool${i}_checked=" >> "$STATE_FILE.$$.tmp"
+			i=$((i+1))
+			continue
+		fi
+		set -- $(parse_url "$url")
+		host=$1; port=$2
+		ms=$(tcp_ms "$host" "$port")
+		rc=$?
+		checked=$(date +%s 2>/dev/null || echo 0)
+		if [ $rc -ne 0 ] || [ "$ms" = "-1" ]; then
+			echo "pool${i}_ms=-1" >> "$STATE_FILE.$$.tmp"
+			echo "pool${i}_status=unreachable" >> "$STATE_FILE.$$.tmp"
+			append_hist $i -1
+		else
+			echo "pool${i}_ms=$ms" >> "$STATE_FILE.$$.tmp"
+			echo "pool${i}_status=ok" >> "$STATE_FILE.$$.tmp"
+			append_hist $i "$ms"
+		fi
+		echo "pool${i}_host=$host" >> "$STATE_FILE.$$.tmp"
+		echo "pool${i}_port=$port" >> "$STATE_FILE.$$.tmp"
+		echo "pool${i}_checked=$checked" >> "$STATE_FILE.$$.tmp"
+		# optional ICMP (best-effort, ignore failure)
+		if [ "$ICMP" = "1" ]; then
+			ping -c 1 -W 2 "$host" >/dev/null 2>&1 && echo "pool${i}_icmp=1" >> "$STATE_FILE.$$.tmp" || echo "pool${i}_icmp=0" >> "$STATE_FILE.$$.tmp"
+		fi
+		i=$((i+1))
+	done
+	mv "$STATE_FILE.$$.tmp" "$STATE_FILE"
+}
+
+# once|probe|now: a single probe then exit, so a save can refresh latency
+# without restarting the daemon (and without waiting for INTERVAL_SECS).
+case $1 in
+	once|probe|now)
+		[ "$ENABLED" = "1" ] && probe_all
+		exit 0
+		;;
+esac
+
+log "ping daemon start interval=${INTERVAL_SECS}s"
+while true; do
+	[ -f "$CONF_OVR" ] && . "$CONF_OVR"
+	if [ "$ENABLED" = "1" ]; then
+		probe_all
+	fi
+	sleep "$INTERVAL_SECS"
+done

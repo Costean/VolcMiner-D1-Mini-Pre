@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="cache-control" content="no-cache" />
+  <title>Costean OS — D1 Mini</title>
+  <link rel="stylesheet" href="/costean/css/app.css?v=1.0.0-costean.18" />
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#">
+      <svg viewBox="0 0 28 28" width="30" height="30" aria-hidden="true"><rect x="7" y="7" width="14" height="14" rx="2.5" transform="rotate(45 14 14)" fill="none" stroke="var(--acc)" stroke-width="2.6"/><path d="M10.5 17.5 17.5 10.5" stroke="var(--acc2)" stroke-width="2.6" stroke-linecap="round"/></svg>
+      <span><b>Costean <em>OS</em></b><i id="fw-version">VolcMiner D1 Mini Pre</i></span>
+    </a>
+    <nav id="nav">
+      <button data-page="dashboard" class="active">Dashboard</button>
+      <button data-page="pools">Pools</button>
+      <button data-page="split">Split</button>
+      <button data-page="schedule">Schedule</button>
+      <button data-page="network">Network</button>
+      <button data-page="settings">Settings</button>
+      <button data-page="system">System</button>
+      <a class="nav-diag" href="/cgi-bin/costean/diag.cgi">Diagnostics</a>
+    </nav>
+  </header>
+  <main id="app">
+    <section id="page-dashboard" class="page active">
+      <div id="power-state-banner" class="power-banner state-mining">
+        <div class="pb-left">
+          <div class="pb-title-row">
+            <span id="pb-badge" class="pill ok">Mining</span>
+            <strong id="pb-title">Mining active</strong>
+          </div>
+          <div id="pb-detail" class="mute">Hashboard rails powered · checking schedule…</div>
+        </div>
+        <div class="pb-actions">
+          <button type="button" id="btn-standby" class="ghost">Standby</button>
+          <button type="button" id="btn-resume" class="primary" hidden>Resume mining</button>
+          <button type="button" id="btn-shutdown" class="danger">Shut down</button>
+        </div>
+      </div>
+      <div id="safe-unplug-hero" class="safe-unplug-hero" hidden>
+        <div class="su-icon" aria-hidden="true">✓</div>
+        <div class="su-body">
+          <h2>SAFE TO UNPLUG</h2>
+          <p id="su-detail">Hashboard rail power is off and the chips have cooled down. You can safely unplug the miner now.</p>
+        </div>
+        <div class="su-actions">
+          <button type="button" id="btn-resume-hero" class="ghost">Resume mining</button>
+        </div>
+      </div>
+      <div id="block-banner" class="block-banner" hidden>
+        <div>
+          <strong>Block found!</strong>
+          <span id="block-banner-detail" class="mute"></span>
+        </div>
+        <button type="button" id="block-banner-dismiss" class="ghost">Dismiss</button>
+      </div>
+      <div class="cards" id="summary-cards"></div>
+      <div class="panel" id="split-strip" style="display:none">
+        <h2>Pool split</h2>
+        <div id="split-strip-body" class="mute">—</div>
+        <div class="splitbar" id="split-bar"></div>
+      </div>
+      <div class="panel">
+        <h2>Chains</h2>
+        <div class="table-wrap"><table id="chains-table"><thead>
+          <tr><th>Chain</th><th>Hashrate</th><th>Found</th><th>Temp</th><th>Status</th></tr>
+        </thead><tbody></tbody></table></div>
+      </div>
+      <div class="panel">
+        <h2>Pools</h2>
+        <div class="table-wrap"><table id="pools-table"><thead>
+          <tr><th>#</th><th>URL</th><th>User</th><th>Status</th><th>Accepted</th><th>Rejected</th><th title="Difficulty accepted (total) / last share difficulty">Difficulty</th><th>Latency</th></tr>
+        </thead><tbody></tbody></table></div>
+      </div>
+      <div class="panel">
+        <h2>Fans / Cooling</h2>
+        <div id="fans" class="mute mono">—</div>
+      </div>
+      <div class="panel" id="power-card">
+        <h2>Power and profit</h2>
+        <div id="power-body" class="mute">—</div>
+      </div>
+      <div class="panel" id="charts-panel">
+        <h2>Graphs</h2>
+        <div class="chart-toolbar">
+          <span class="mute">Range</span>
+          <button type="button" class="ghost chart-range active" data-range="1h">1h</button>
+          <button type="button" class="ghost chart-range" data-range="6h">6h</button>
+          <button type="button" class="ghost chart-range" data-range="24h">24h</button>
+        </div>
+        <div class="chart-block"><div class="chart-label">Hashrate</div><div id="chart-hash" class="chart"></div></div>
+        <div class="chart-block"><div class="chart-label">Temperature (chain 1 / 2)</div><div id="chart-temp" class="chart"></div></div>
+        <div class="chart-block"><div class="chart-label">Fans</div><div id="chart-fan" class="chart"></div></div>
+        <div class="chart-block"><div class="chart-label">Pool accepted difficulty</div><div id="chart-shares" class="chart"></div></div>
+      </div>
+      <div class="panel" id="dash-log-panel">
+        <h2>Power &amp; state log</h2>
+        <pre id="dash-events-log" class="code event-log">No state changes logged yet.</pre>
+      </div>
+    </section>
+
+    <section id="page-pools" class="page">
+      <div class="panel">
+        <h2>Pool configuration</h2>
+        <p class="hint">Writes <code>/config/cgminer.conf</code>. Mining settings other than pools are preserved.</p>
+        <form id="pools-form">
+          <div class="pool-block" data-i="1"><h3>Pool 1</h3>
+            <label>URL <input name="url1" placeholder="stratum+tcp://host:port" /></label>
+            <label>Worker <input name="user1" /></label>
+            <label>Password <input name="pass1" /></label>
+            <label>Protocol <select name="proto1" class="proto-sel" data-i="1">
+              <option value="v1">V1 (default)</option>
+              <option value="tls">V1+TLS (encrypted)</option>
+              <option value="sv2">V2 (experimental)</option>
+            </select></label>
+            <div class="proto-tls" id="proto-tls-1" hidden>
+              <label class="check"><input type="checkbox" name="insecure1" value="1" /> Skip certificate check (insecure, only for pools with a self-signed certificate)</label>
+              <div class="mute">Encrypted by an on-miner proxy; the certificate is checked against the built-in CA list. Mining-Dutch: TLS is on the same port as plain V1 (8888).</div>
+            </div>
+            <div class="proto-sv2" id="proto-sv2-1" hidden>
+              <label>Pool authority key <input name="sv2key1" placeholder="base58 key from the pool" /></label>
+              <div class="warn-note">Experimental. No known Scrypt (LTC/DOGE) pool supports Stratum V2 yet, so this has only been tested against a local test pool. Use V1 or V1+TLS for real mining.</div>
+            </div>
+            <div class="mute" id="proto-status-1"></div>
+            <div class="mute" id="lat-hint-1">Latency: —</div>
+          </div>
+          <div class="pool-block" data-i="2"><h3>Pool 2</h3>
+            <label>URL <input name="url2" /></label>
+            <label>Worker <input name="user2" /></label>
+            <label>Password <input name="pass2" /></label>
+            <label>Protocol <select name="proto2" class="proto-sel" data-i="2">
+              <option value="v1">V1 (default)</option>
+              <option value="tls">V1+TLS (encrypted)</option>
+              <option value="sv2">V2 (experimental)</option>
+            </select></label>
+            <div class="proto-tls" id="proto-tls-2" hidden>
+              <label class="check"><input type="checkbox" name="insecure2" value="1" /> Skip certificate check (insecure, only for pools with a self-signed certificate)</label>
+              <div class="mute">Encrypted by an on-miner proxy; the certificate is checked against the built-in CA list. Mining-Dutch: TLS is on the same port as plain V1 (8888).</div>
+            </div>
+            <div class="proto-sv2" id="proto-sv2-2" hidden>
+              <label>Pool authority key <input name="sv2key2" placeholder="base58 key from the pool" /></label>
+              <div class="warn-note">Experimental. No known Scrypt (LTC/DOGE) pool supports Stratum V2 yet, so this has only been tested against a local test pool. Use V1 or V1+TLS for real mining.</div>
+            </div>
+            <div class="mute" id="proto-status-2"></div>
+            <div class="mute" id="lat-hint-2">Latency: —</div>
+          </div>
+          <div class="pool-block" data-i="3"><h3>Pool 3</h3>
+            <label>URL <input name="url3" /></label>
+            <label>Worker <input name="user3" /></label>
+            <label>Password <input name="pass3" /></label>
+            <label>Protocol <select name="proto3" class="proto-sel" data-i="3">
+              <option value="v1">V1 (default)</option>
+              <option value="tls">V1+TLS (encrypted)</option>
+              <option value="sv2">V2 (experimental)</option>
+            </select></label>
+            <div class="proto-tls" id="proto-tls-3" hidden>
+              <label class="check"><input type="checkbox" name="insecure3" value="1" /> Skip certificate check (insecure, only for pools with a self-signed certificate)</label>
+              <div class="mute">Encrypted by an on-miner proxy; the certificate is checked against the built-in CA list. Mining-Dutch: TLS is on the same port as plain V1 (8888).</div>
+            </div>
+            <div class="proto-sv2" id="proto-sv2-3" hidden>
+              <label>Pool authority key <input name="sv2key3" placeholder="base58 key from the pool" /></label>
+              <div class="warn-note">Experimental. No known Scrypt (LTC/DOGE) pool supports Stratum V2 yet, so this has only been tested against a local test pool. Use V1 or V1+TLS for real mining.</div>
+            </div>
+            <div class="mute" id="proto-status-3"></div>
+            <div class="mute" id="lat-hint-3">Latency: —</div>
+          </div>
+          <div class="actions">
+            <button type="submit" class="primary">Save &amp; restart miner</button>
+            <span id="pools-msg" class="msg"></span>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="page-split" class="page">
+      <div class="panel">
+        <h2>Pool split</h2>
+        <p class="hint">Split hashrate across pools at the same time using cgminer load-balance quotas (Costean OS). Off by default — when off, normal failover applies. A pool at 0% is a failover backup only.</p>
+        <form id="split-form" class="grid2">
+          <label>Enabled
+            <select name="ENABLED"><option value="0">Off</option><option value="1">On</option></select>
+          </label>
+          <label class="span2 mute" id="split-live">Status: —</label>
+          <div class="span2">
+            <div class="wrow"><span class="swatch p0"></span><span>Pool 1 %</span><input type="range" id="pct0-range" min="0" max="100" /><input type="number" name="PCT0" min="0" max="100" /><span class="mono" id="pct0l">50%</span></div>
+            <div class="wrow"><span class="swatch p1"></span><span>Pool 2 %</span><input type="range" id="pct1-range" min="0" max="100" /><input type="number" name="PCT1" min="0" max="100" /><span class="mono" id="pct1l">50%</span></div>
+            <div class="wrow"><span class="swatch p2"></span><span>Pool 3 %</span><input type="range" id="pct2-range" min="0" max="100" /><input type="number" name="PCT2" min="0" max="100" /><span class="mono" id="pct2l">0%</span></div>
+            <div class="splitbar" id="split-preview"><i class="p0" style="width:50%"></i><i class="p1" style="width:50%"></i><i class="p2" style="width:0%"></i></div>
+            <div class="mute" id="split-sum">total 100%</div>
+            <div class="mute" id="split-enable-hint" hidden>Turn Enabled to On, then Save, or the new split stays off.</div>
+          </div>
+          <div class="actions span2">
+            <button type="button" class="ghost" id="split-even">Even split</button>
+            <button type="submit" class="primary">Save split</button>
+            <span id="split-msg" class="msg"></span>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="page-schedule" class="page">
+      <div class="panel">
+        <h2>Standby schedule</h2>
+        <p class="hint">Runs directly on the miner's own clock — no browser window needed. During a scheduled standby window, mining stops and hashboard rail power is cut while the web UI and network stay up. Mining resumes automatically when the window ends.</p>
+        <div class="sched-meta">
+          <span>Miner clock: <strong id="sched-clock" class="mono">—</strong></span>
+          <span>Next change: <strong id="sched-next" class="mono">—</strong></span>
+        </div>
+        <form id="schedule-form">
+          <div class="grid2">
+            <label>Schedule enabled
+              <select name="ENABLED">
+                <option value="0">Off</option>
+                <option value="1">On</option>
+              </select>
+            </label>
+            <label>Local time zone
+              <select name="TZ_PRESET" id="tz-preset">
+                <option value="America/Toronto|EST5EDT,M3.2.0,M11.1.0">America/Toronto (Eastern)</option>
+                <option value="America/New_York|EST5EDT,M3.2.0,M11.1.0">America/New_York (Eastern)</option>
+                <option value="America/Chicago|CST6CDT,M3.2.0,M11.1.0">America/Chicago (Central)</option>
+                <option value="America/Denver|MST7MDT,M3.2.0,M11.1.0">America/Denver (Mountain)</option>
+                <option value="America/Los_Angeles|PST8PDT,M3.2.0,M11.1.0">America/Los_Angeles (Pacific)</option>
+                <option value="America/Vancouver|PST8PDT,M3.2.0,M11.1.0">America/Vancouver (Pacific)</option>
+                <option value="America/Halifax|AST4ADT,M3.2.0,M11.1.0">America/Halifax (Atlantic)</option>
+                <option value="UTC|UTC0">UTC</option>
+                <option value="Europe/London|GMT0BST,M3.5.0/1,M10.5.0">Europe/London</option>
+                <option value="Europe/Berlin|CET-1CEST,M3.5.0,M10.5.0/3">Europe/Berlin</option>
+              </select>
+            </label>
+          </div>
+          <div id="sched-windows" class="sched-windows"></div>
+          <h3 class="subhead">Safe shut down &amp; rail control</h3>
+          <div class="grid2">
+            <label>Cool-down target temp (°C)
+              <input type="number" name="COOL_TARGET_C" min="25" max="65" step="1" value="40" />
+            </label>
+            <label>Timed cool-down fallback (seconds)
+              <input type="number" name="COOL_FALLBACK_SECS" min="30" max="600" step="10" value="180" />
+            </label>
+            <label class="span2">Hashboard rail power-off method
+              <select name="RAIL_OFF_METHOD">
+                <option value="loadfpga">Stock loadfpga 0 1300 (PSU I2C off + PS_EN GPIO 974) — recommended</option>
+                <option value="cgminer_only">Stop cgminer only (fallback if rail-off causes issues)</option>
+              </select>
+            </label>
+          </div>
+          <div class="actions">
+            <button type="submit" class="primary">Save schedule &amp; power settings</button>
+            <span id="sched-msg" class="msg"></span>
+          </div>
+        </form>
+      </div>
+      <div class="panel">
+        <h2>Power &amp; schedule event log</h2>
+        <pre id="power-events-log" class="code event-log">Loading…</pre>
+      </div>
+    </section>
+
+    <section id="page-network" class="page">
+      <div class="panel">
+        <h2>Network</h2>
+        <pre id="net-info" class="code">Loading…</pre>
+      </div>
+    </section>
+
+
+    <section id="page-settings" class="page">
+      <div class="panel">
+        <h2>Discord alerts</h2>
+        <p class="hint">Alerts are sent from the miner to a webhook you paste. Create one in Discord: Server settings → Integrations → Webhooks → New webhook, then Copy Webhook URL. The URL is stored only on this miner and is never shown back in full. Off by default — nothing is sent until you enable alerts and save a webhook.</p>
+        <form id="alerts-form">
+          <label>Enabled
+            <select name="ENABLED"><option value="0">Off</option><option value="1">On</option></select>
+          </label>
+          <label>Miner name
+            <input name="NAME" maxlength="60" placeholder="VolcMiner D1 Mini Pre" />
+          </label>
+          <label class="span2">Discord webhook URL
+            <input name="WEBHOOK" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/…" />
+            <span class="mute" id="webhook-hint">Not set</span>
+          </label>
+          <label class="check"><input type="checkbox" name="ALERT_HASHRATE" value="1" /> Hashrate below
+            <input type="number" name="HASHRATE_GH" min="0" step="0.1" /> GH/s for
+            <input type="number" name="HASHRATE_MINUTES" min="1" step="1" /> minutes
+          </label>
+          <label class="check"><input type="checkbox" name="ALERT_POOL" value="1" /> Pool dead / not alive (per pool)</label>
+          <label class="check"><input type="checkbox" name="ALERT_TEMP" value="1" /> Chain temp above
+            <input type="number" name="TEMP_C" min="1" step="1" /> °C
+          </label>
+          <label class="check"><input type="checkbox" name="ALERT_FAN" value="1" /> Fan failure (0 RPM)</label>
+          <label class="check"><input type="checkbox" name="ALERT_REBOOT" value="1" /> Miner rebooted / cgminer restarted</label>
+          <label class="check"><input type="checkbox" name="ALERT_BLOCK" value="1" /> Block found</label>
+          <label class="check"><input type="checkbox" name="ALERT_SPLIT" value="1" /> Split configured but miner is running Failover</label>
+          <label>Cooldown (seconds)
+            <input type="number" name="COOLDOWN_SECS" min="60" step="60" />
+          </label>
+          <div class="actions span2">
+            <button type="submit" class="primary">Save alerts</button>
+            <button type="button" class="ghost" id="btn-test-alert">Send test alert</button>
+            <span id="alerts-msg" class="msg"></span>
+          </div>
+        </form>
+      </div>
+      <div class="panel">
+        <h2>Power and electricity</h2>
+        <p class="hint">The default estimate is 500 W at 2.2 GH/s, scaled with hashrate. Set measured watts if you have a meter reading. Currency is CAD by default. Profit is opt-in and uses public HTTPS price/difficulty feeds when they work; otherwise fill in a manual revenue per GH/s per day.</p>
+        <form id="power-form" class="grid2">
+          <label>Measured watts (optional)
+            <input type="number" name="WATTS_OVERRIDE" min="0" step="1" placeholder="leave empty to estimate" />
+          </label>
+          <label>Reference watts
+            <input type="number" name="REF_WATTS" min="1" step="1" />
+          </label>
+          <label>Reference GH/s
+            <input type="number" name="REF_GHS" min="0.1" step="0.1" />
+          </label>
+          <label>Electricity rate (per kWh)
+            <input type="number" name="KWH_RATE" min="0" step="0.001" />
+          </label>
+          <label>Currency
+            <input name="CURRENCY" maxlength="8" />
+          </label>
+          <label>Profit estimates
+            <select name="PROFIT_ENABLED"><option value="0">Off</option><option value="1">On (fetch prices)</option></select>
+          </label>
+          <label>Manual revenue per GH/s per day (optional)
+            <input type="number" name="REV_PER_GH_DAY" min="0" step="0.01" />
+          </label>
+          <label>LTC block reward
+            <input type="number" name="LTC_REWARD" min="0" step="0.01" />
+          </label>
+          <div class="actions span2">
+            <button type="submit" class="primary">Save power settings</button>
+            <span id="power-msg" class="msg"></span>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="page-system" class="page">
+      <div class="panel">
+        <h2>Firmware</h2>
+        <p id="sys-version" class="mute">—</p>
+        <form id="upgrade-form">
+          <label class="file">Upgrade package (.gz)
+            <input type="file" name="file1" id="upgrade-file" accept=".gz,.tar.gz,application/gzip" />
+          </label>
+          <div class="actions">
+            <button type="submit" class="primary">Upload &amp; flash</button>
+            <span id="upgrade-msg" class="msg"></span>
+          </div>
+        </form>
+        <p class="hint">Uses the stock updater. Keep a FAT32 SD recovery card of stock firmware before flashing. Stock UI: <a href="/stock.html">/stock.html</a>.</p>
+      </div>
+      <div class="panel">
+        <h2>Diagnostics</h2>
+        <p class="hint">A read-only report of miner state, DNS, and the last webhook attempts. Passwords and the webhook URL are masked.</p>
+        <p><a href="/cgi-bin/costean/diag.cgi">Open diagnostics</a></p>
+      </div>
+      <div class="panel">
+        <h2>Actions</h2>
+        <div class="actions">
+          <button type="button" id="btn-restart-miner" class="ghost">Restart miner</button>
+          <button type="button" id="btn-reboot" class="danger">Reboot device</button>
+          <span id="sys-msg" class="msg"></span>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <span id="fw-footer">Costean OS D1 1.0.0-costean.18</span>
+    <span id="clock"></span>
+  </footer>
+  <script src="/costean/js/app.js?v=1.0.0-costean.18"></script>
+</body>
+</html>

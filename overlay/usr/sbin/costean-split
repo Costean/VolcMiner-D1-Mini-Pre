@@ -1,0 +1,253 @@
+#!/bin/sh
+# Costean OS: apply or remove cgminer load-balance quotas.
+# Never switchpool and never run a time-slice loop. A bare invocation
+# (no args, or start) only applies the saved split to /config/cgminer.conf
+# and exits, so an old init script cannot bring back cycling.
+
+CONF=/config/cgminer.conf
+SPLIT_ETC=/etc/costean/split.conf
+SPLIT_CFG=/config/costean-split.conf
+
+jesc() {
+	printf '%s' "$1" | tr -d '\n\r\t' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+load_split() {
+	ENABLED=0
+	PCT0=50
+	PCT1=50
+	PCT2=0
+	[ -f "$SPLIT_ETC" ] && . "$SPLIT_ETC" 2>/dev/null
+	[ -f "$SPLIT_CFG" ] && . "$SPLIT_CFG" 2>/dev/null
+	case $ENABLED in 1) ENABLED=1 ;; *) ENABLED=0 ;; esac
+	case $PCT0 in ''|*[!0-9]*) PCT0=0 ;; esac
+	case $PCT1 in ''|*[!0-9]*) PCT1=0 ;; esac
+	case $PCT2 in ''|*[!0-9]*) PCT2=0 ;; esac
+}
+
+# Rewrite pool url/quota lines and the load-balance key. Other keys, including
+# user/pass, are left alone. ENABLED=0 restores url lines and drops load-balance.
+apply_conf() {
+	load_split
+	if [ ! -s "$CONF" ]; then
+		if [ -f /config/cgminer.conf.factory ]; then
+			cp /config/cgminer.conf.factory "$CONF"
+		elif [ -f /etc/cgminer.conf.factory ]; then
+			cp /etc/cgminer.conf.factory "$CONF"
+		else
+			echo "error: no cgminer.conf" >&2
+			return 1
+		fi
+	fi
+	export ENABLED PCT0 PCT1 PCT2
+	HAVE_LB=0
+	if [ "$ENABLED" = 1 ] && grep -q '"load-balance"' "$CONF" 2>/dev/null; then
+		HAVE_LB=1
+	fi
+	export HAVE_LB
+	awk '
+function qurl(line,    i, v) {
+	i = index(line, ":")
+	if (i == 0) return ""
+	v = substr(line, i + 1)
+	sub(/^[^"]*"/, "", v)
+	sub(/".*$/, "", v)
+	if (line ~ /"quota"[ \t]*:/) sub(/^[0-9]+;/, "", v)
+	return v
+}
+function trailcomma(line) {
+	return (line ~ /,[ \t\r]*$/) ? "," : ""
+}
+function lead(line,    p) {
+	p = line
+	sub(/["].*$/, "", p)
+	return p
+}
+function is_rbrace(s) {
+	return (s ~ /^[ \t]*}[ \t]*$/)
+}
+function is_lb_line(s) {
+	return (s ~ /"load-balance"[ \t]*:/)
+}
+function is_blank(s) {
+	return (s ~ /^[ \t\r]*$/)
+}
+function emit_lb(last) {
+	if (!en || saw_lb) return
+	if (last) print "\"load-balance\" : true"
+	else print "\"load-balance\" : true,"
+	saw_lb = 1
+}
+# Place the key immediately before the next object key or close-brace.
+# If that line is already the key, keep or drop it; never insert a second copy.
+function place_lb_before(line) {
+	if (is_lb_line(line)) {
+		if (en) {
+			print lead(line) "\"load-balance\" : true" trailcomma(line)
+			saw_lb = 1
+		}
+		return
+	}
+	emit_lb(is_rbrace(line))
+	print line
+}
+# Called after the pools array and its separating comma have been printed.
+function after_pools_close(    n, line) {
+	inserted = 1
+	saw_pools = 0
+	while ((n = getline line) > 0) {
+		if (is_blank(line)) {
+			print line
+			continue
+		}
+		place_lb_before(line)
+		return
+	}
+	emit_lb(1)
+}
+# Called after a bare ] (comma may be on the next line).
+function consume_after_bare_bracket(    n, line, rest) {
+	while ((n = getline line) > 0) {
+		if (is_blank(line)) {
+			print line
+			continue
+		}
+		if (line ~ /^[ \t]*,[ \t]*$/) {
+			print line
+			after_pools_close()
+			return
+		}
+		if (line ~ /^[ \t]*,/) {
+			rest = line
+			sub(/^[ \t]*,[ \t]*/, "", rest)
+			print ","
+			inserted = 1
+			saw_pools = 0
+			if (rest != "") place_lb_before(rest)
+			else after_pools_close()
+			return
+		}
+		inserted = 1
+		saw_pools = 0
+		if (is_lb_line(line)) {
+			place_lb_before(line)
+			return
+		}
+		if (en && !saw_lb) {
+			print ","
+			emit_lb(is_rbrace(line))
+		}
+		print line
+		return
+	}
+	inserted = 1
+	saw_pools = 0
+	if (en && !saw_lb) {
+		print ","
+		emit_lb(1)
+	}
+}
+BEGIN {
+	en = ENVIRON["ENABLED"] + 0
+	q[1] = ENVIRON["PCT0"] + 0
+	q[2] = ENVIRON["PCT1"] + 0
+	q[3] = ENVIRON["PCT2"] + 0
+	pool = 0
+	saw_lb = 0
+	saw_pools = 0
+	inserted = 0
+	have_lb = ENVIRON["HAVE_LB"] + 0
+	if (have_lb) saw_lb = 1
+}
+/"load-balance"[ \t]*:/ {
+	if (en) {
+		print lead($0) "\"load-balance\" : true" trailcomma($0)
+		saw_lb = 1
+	}
+	next
+}
+/"balance"[ \t]*:/ {
+	if (en) next
+	print
+	next
+}
+/"url"[ \t]*:/ || /"quota"[ \t]*:/ {
+	pool++
+	url = qurl($0)
+	c = trailcomma($0)
+	pre = lead($0)
+	if (en && url != "" && pool <= 3) {
+		print pre "\"quota\" : \"" q[pool] ";" url "\"" c
+	} else if (en && url != "" && pool > 3) {
+		print
+	} else {
+		print pre "\"url\" : \"" url "\"" c
+	}
+	next
+}
+/"pools"/ { saw_pools = 1; print; next }
+# Factory form: ], on one line.
+/^[ \t]*\],[ \t]*$/ && saw_pools && !inserted {
+	print
+	after_pools_close()
+	next
+}
+# Split form: ] alone, comma maybe on the next line.
+/^[ \t]*\][ \t]*$/ && saw_pools && !inserted {
+	print
+	consume_after_bare_bracket()
+	next
+}
+{ print }
+' "$CONF" > "$CONF.costean.tmp" || return 1
+	if [ ! -s "$CONF.costean.tmp" ]; then
+		rm -f "$CONF.costean.tmp"
+		echo "error: rewrite produced an empty config" >&2
+		return 1
+	fi
+	if cmp -s "$CONF" "$CONF.costean.tmp" 2>/dev/null; then
+		rm -f "$CONF.costean.tmp"
+		echo "unchanged"
+		return 0
+	fi
+	mv "$CONF.costean.tmp" "$CONF"
+	rm -f "$CONF.costean.tmp"
+	sync
+	# Keep the stock backup and the SD fallback in sync (same as set_pools).
+	mkdir -p /config/user_confs 2>/dev/null
+	cp "$CONF" /config/user_confs/cgminer_ltc.conf 2>/dev/null
+	if grep -q ' /sdcard ' /proc/mounts; then
+		mkdir -p /sdcard/costean 2>/dev/null && cp "$CONF" /sdcard/costean/cgminer.conf 2>/dev/null
+	fi
+	sync
+	echo "changed"
+	return 0
+}
+
+mirror_conf() {
+	[ -s "$CONF" ] || return 0
+	mkdir -p /config/user_confs 2>/dev/null
+	cp "$CONF" /config/user_confs/cgminer_ltc.conf 2>/dev/null
+	if grep -q ' /sdcard ' /proc/mounts; then
+		mkdir -p /sdcard/costean 2>/dev/null && cp "$CONF" /sdcard/costean/cgminer.conf 2>/dev/null
+	fi
+	sync
+}
+
+cmd=${1:-apply-conf}
+case $cmd in
+	apply-conf|apply|start)
+		apply_conf
+		;;
+	stop|stop-leftovers)
+		# No daemon to stop; init script still clears leftovers from older images.
+		exit 0
+		;;
+	restart)
+		apply_conf
+		;;
+	*)
+		echo "Usage: $0 {apply-conf|start|stop|restart}" >&2
+		exit 1
+		;;
+esac

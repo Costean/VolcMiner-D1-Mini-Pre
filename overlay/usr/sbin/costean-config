@@ -1,0 +1,37 @@
+#!/bin/sh
+# Costean OS: record where /config lives and keep pool settings on the SD card as a fallback.
+# Runs after the stock setup script (which mounts /config) and before cgminer starts.
+# Also applies saved split quotas to cgminer.conf so load-balance is in effect at start.
+. /usr/lib/costean/pools.sh
+SDCONF=/sdcard/costean/cgminer.conf
+STATE=/tmp/costean-config.state
+fs=ramdisk
+grep -q ' /config ubifs ' /proc/mounts && fs=ubifs
+sd=no
+grep -q ' /sdcard ' /proc/mounts && sd=yes
+echo "config_fs=$fs sdcard=$sd" > $STATE
+if [ "$sd" = yes ] && [ -f "$SDCONF" ] && costean_has_pool "$SDCONF"; then
+	if [ "$fs" != ubifs ] || ! costean_has_pool /config/cgminer.conf; then
+		cp "$SDCONF" /config/cgminer.conf && echo "restored_pools_from_sdcard=yes" >> $STATE
+		# costean.15: the TLS/V2 proxy settings travel with the pool URLs
+		if [ -f /sdcard/costean/costean-proxy.conf ]; then
+			cp /sdcard/costean/costean-proxy.conf /config/costean-proxy.conf
+		else
+			rm -f /config/costean-proxy.conf
+		fi
+		sync
+	fi
+fi
+if [ "$sd" = yes ]; then
+	if [ ! -f /config/costean-sched.conf ] && [ -f /sdcard/costean/costean-sched.conf ]; then
+		cp /sdcard/costean/costean-sched.conf /config/costean-sched.conf
+	fi
+	if [ ! -f /config/costean-power-ctrl.conf ] && [ -f /sdcard/costean/costean-power-ctrl.conf ]; then
+		cp /sdcard/costean/costean-power-ctrl.conf /config/costean-power-ctrl.conf
+	fi
+fi
+if [ -x /usr/sbin/costean-split ]; then
+	out=$(/usr/sbin/costean-split apply-conf 2>/dev/null) || out=error
+	echo "split_apply=$out" >> $STATE
+fi
+exit 0

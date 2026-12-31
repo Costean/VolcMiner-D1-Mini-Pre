@@ -1,0 +1,3 @@
+#!/bin/sh
+# Costean OS: vendor phone-home (poolConnect) disabled.
+exit 0

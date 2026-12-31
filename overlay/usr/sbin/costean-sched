@@ -1,0 +1,241 @@
+#!/bin/sh
+# Costean OS: On-device weekly standby scheduler (no browser needed).
+# Evaluates weekly windows in the configured POSIX timezone (supports DST and overnight windows).
+
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+
+SCHED_ETC=/etc/costean/sched.conf
+SCHED_CFG=/config/costean-sched.conf
+STATE_FILE=/tmp/costean-power.state
+OVERRIDE_FILE=/tmp/costean-sched.override
+PID_FILE=/var/run/costean-sched.pid
+POWER_BIN=/usr/sbin/costean-power
+
+if [ -n "$COSTEAN_ROOT" ]; then
+	SCHED_ETC="$COSTEAN_ROOT/etc/costean/sched.conf"
+	SCHED_CFG="$COSTEAN_ROOT/config/costean-sched.conf"
+	STATE_FILE="$COSTEAN_ROOT/tmp/costean-power.state"
+	OVERRIDE_FILE="$COSTEAN_ROOT/tmp/costean-sched.override"
+	PID_FILE="$COSTEAN_ROOT/tmp/costean-sched.pid"
+	POWER_BIN="$COSTEAN_ROOT/usr/sbin/costean-power"
+fi
+
+is_int() { case $1 in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+
+load_sched() {
+	ENABLED=0
+	TZ_NAME="America/Toronto"
+	TZ_POSIX="EST5EDT,M3.2.0,M11.1.0"
+	W1="0|1,2,3,4,5|07:00|19:00"
+	W2="0|0,6|00:00|00:00"
+	W3="0||00:00|00:00"
+	W4="0||00:00|00:00"
+	[ -f "$SCHED_ETC" ] && . "$SCHED_ETC" 2>/dev/null
+	[ -f "$SCHED_CFG" ] && . "$SCHED_CFG" 2>/dev/null
+	case "$ENABLED" in 1) ENABLED=1 ;; *) ENABLED=0 ;; esac
+	[ -n "$TZ_POSIX" ] || TZ_POSIX="EST5EDT,M3.2.0,M11.1.0"
+	export TZ="$TZ_POSIX"
+}
+
+eval_sched() {
+	load_sched
+	if [ "$ENABLED" != "1" ]; then
+		echo "ACTIVE=0"
+		echo "UNTIL_MIN=0"
+		echo "UNTIL_LABEL="
+		echo "NEXT_ACTION=None"
+		echo "NEXT_LABEL=Schedule disabled"
+		return 0
+	fi
+
+	if [ -n "$COSTEAN_NOW_EPOCH" ] && is_int "$COSTEAN_NOW_EPOCH"; then
+		_now_ep="$COSTEAN_NOW_EPOCH"
+		_now_parts=$(date -d "@$_now_ep" '+%Y %w %H %M %Z' 2>/dev/null || date '+%Y %w %H %M %Z')
+	else
+		_now_ep=$(date +%s)
+		_now_parts=$(date '+%Y %w %H %M %Z')
+	fi
+
+	_yr=$(printf '%s' "$_now_parts" | awk '{print $1}')
+	_dow=$(printf '%s' "$_now_parts" | awk '{print $2}')
+	_hr=$(printf '%s' "$_now_parts" | awk '{print $3}')
+	_mn=$(printf '%s' "$_now_parts" | awk '{print $4}')
+	_tz=$(printf '%s' "$_now_parts" | awk '{print $5}')
+
+	if ! is_int "$_yr" || [ "$_yr" -lt 2025 ]; then
+		echo "ACTIVE=0"
+		echo "UNTIL_MIN=0"
+		echo "UNTIL_LABEL="
+		echo "NEXT_ACTION=None"
+		echo "NEXT_LABEL=Waiting for NTP clock sync"
+		return 0
+	fi
+
+	awk -v dow="$_dow" -v hr="$_hr" -v mn="$_mn" -v tz="$_tz" \
+		-v w1="$W1" -v w2="$W2" -v w3="$W3" -v w4="$W4" '
+	function tomin(hhmm,    a) {
+		if (split(hhmm, a, ":") != 2) return -1
+		if (a[1] !~ /^[0-9]+$/ || a[2] !~ /^[0-9]+$/) return -1
+		if (a[1]+0 > 23 || a[2]+0 > 59) return -1
+		return (a[1]+0)*60 + (a[2]+0)
+	}
+	function fmt_wmin(wm,    d, m, hh, mm, dn) {
+		wm = wm % 10080
+		if (wm < 0) wm += 10080
+		d = int(wm / 1440)
+		m = wm % 1440
+		hh = int(m / 60)
+		mm = m % 60
+		split("Sun Mon Tue Wed Thu Fri Sat", dn, " ")
+		return sprintf("%s %02d:%02d %s", dn[d+1], hh, mm, tz)
+	}
+	BEGIN {
+		for (i = 0; i < 10080; i++) bm[i] = 0
+		W[1]=w1; W[2]=w2; W[3]=w3; W[4]=w4
+		any_win = 0
+		for (wi = 1; wi <= 4; wi++) {
+			if (split(W[wi], f, "|") < 4) continue
+			if (f[1] != "1") continue
+			s = tomin(f[3]); e = tomin(f[4])
+			if (s < 0 || e < 0 || s == e) continue
+			nd = split(f[2], days, ",")
+			for (di = 1; di <= nd; di++) {
+				d = days[di]
+				if (d !~ /^[0-6]$/) continue
+				d = d + 0
+				any_win = 1
+				if (s < e) {
+					for (m = s; m < e; m++) bm[d*1440 + m] = 1
+				} else {
+					for (m = s; m < 1440; m++) bm[d*1440 + m] = 1
+					nday = (d + 1) % 7
+					for (m = 0; m < e; m++) bm[nday*1440 + m] = 1
+				}
+			}
+		}
+		if (!any_win) {
+			print "ACTIVE=0"
+			print "UNTIL_MIN=0"
+			print "UNTIL_LABEL="
+			print "NEXT_ACTION=None"
+			print "NEXT_LABEL=No active windows configured"
+			exit 0
+		}
+		cur = (dow + 0) * 1440 + (hr + 0) * 60 + (mn + 0)
+		active = bm[cur]
+		delta = 0
+		for (step = 1; step <= 10080; step++) {
+			idx = (cur + step) % 10080
+			if (bm[idx] != active) {
+				delta = step
+				break
+			}
+		}
+		if (delta == 0) {
+			if (active) {
+				print "ACTIVE=1"
+				print "UNTIL_MIN=10080"
+				print "UNTIL_LABEL=Always"
+				print "NEXT_ACTION=None"
+				print "NEXT_LABEL=Standby (all week)"
+			} else {
+				print "ACTIVE=0"
+				print "UNTIL_MIN=0"
+				print "UNTIL_LABEL="
+				print "NEXT_ACTION=None"
+				print "NEXT_LABEL=No active windows configured"
+			}
+			exit 0
+		}
+		lbl = fmt_wmin(cur + delta)
+		if (active) {
+			print "ACTIVE=1"
+			print "UNTIL_MIN=" delta
+			print "UNTIL_LABEL=" lbl
+			print "NEXT_ACTION=Resume"
+			print "NEXT_LABEL=Resume at " lbl
+		} else {
+			print "ACTIVE=0"
+			print "UNTIL_MIN=0"
+			print "UNTIL_LABEL="
+			print "NEXT_ACTION=Standby"
+			print "NEXT_LABEL=Standby at " lbl
+		}
+	}'
+}
+
+do_check_now() {
+	_out=$(eval_sched)
+	_act=$(printf '%s\n' "$_out" | sed -n 's/^ACTIVE=//p')
+	if [ "$_act" = "1" ]; then
+		_um=$(printf '%s\n' "$_out" | sed -n 's/^UNTIL_MIN=//p')
+		_ul=$(printf '%s\n' "$_out" | sed -n 's/^UNTIL_LABEL=//p')
+		_now=${COSTEAN_NOW_EPOCH:-$(date +%s)}
+		_uep=$((_now + _um * 60))
+		printf 'ACTIVE %s %s\n' "$_uep" "$_ul"
+		return 0
+	fi
+	return 1
+}
+
+do_next_change() {
+	eval_sched | sed -n 's/^NEXT_LABEL=//p'
+}
+
+do_tick() {
+	_out=$(eval_sched)
+	_act=$(printf '%s\n' "$_out" | sed -n 's/^ACTIVE=//p')
+	_um=$(printf '%s\n' "$_out" | sed -n 's/^UNTIL_MIN=//p')
+	_ul=$(printf '%s\n' "$_out" | sed -n 's/^UNTIL_LABEL=//p')
+
+	STATE=mining
+	REASON=""
+	[ -f "$STATE_FILE" ] && . "$STATE_FILE" 2>/dev/null
+
+	case "$STATE" in
+		cooling|safe_unplug) return 0 ;;
+	esac
+
+	_now=${COSTEAN_NOW_EPOCH:-$(date +%s)}
+
+	if [ "$_act" = "1" ]; then
+		if [ -f "$OVERRIDE_FILE" ]; then
+			_ov=$(cat "$OVERRIDE_FILE" 2>/dev/null)
+			if is_int "$_ov" && [ "$_now" -lt "$_ov" ]; then
+				return 0
+			fi
+			rm -f "$OVERRIDE_FILE"
+		fi
+		_uep=$((_now + _um * 60))
+		if [ "$STATE" != "standby" ]; then
+			"$POWER_BIN" standby schedule "$_ul" "$_uep"
+		fi
+	else
+		rm -f "$OVERRIDE_FILE"
+		if [ "$STATE" = "standby" ] && [ "$REASON" = "schedule" ]; then
+			"$POWER_BIN" resume schedule
+		fi
+	fi
+}
+
+do_daemon() {
+	echo $$ > "$PID_FILE"
+	trap 'rm -f "$PID_FILE"; exit 0' TERM INT
+	while true; do
+		do_tick >/dev/null 2>&1 || true
+		sleep 15
+	done
+}
+
+case "$1" in
+	check-now)   do_check_now ;;
+	next-change) do_next_change ;;
+	tick)        do_tick ;;
+	daemon)      do_daemon ;;
+	eval)        eval_sched ;;
+	*)
+		echo "Usage: $0 {check-now|next-change|tick|daemon|eval}" >&2
+		exit 1
+		;;
+esac
+exit $?

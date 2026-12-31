@@ -1,0 +1,33 @@
+# build output
+build-out/
+out-arm/
+out-host/
+src/*/out-arm/
+src/*/out-host/
+*.o
+
+# toolchain (supplied separately, never committed)
+toolchain/
+
+# python
+__pycache__/
+*.pyc
+
+# stock VolcMiner files and built images (never committed)
+stock/
+BOOT.BIN
+BOOT-NAND.bin
+devicetree.dtb
+uImage
+initramfs.bin.SD
+uramdisk.image.gz
+*.cpio
+*.cpio.gz
+fw.gz
+fw.bin
+*.zip
+*.tar.gz
+
+# editor / OS
+*.swp
+.DS_Store
